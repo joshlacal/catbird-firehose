@@ -1,0 +1,203 @@
+name: Release binary
+
+# Builds the production catbird-firehose Linux x86_64 binary from the sibling
+# commits pinned in scripts/canonical-sibling-provenance.env. Production last
+# shipped a binary built by hand on the netcup host; this makes it in CI.
+#
+# The build job compiles with read-only permissions, on pull requests and on
+# main. Only on main does a second job, which compiles nothing, attach a signed
+# build-provenance attestation to the binary and publish it to GHCR inside a
+# single-file image, so the production host can pull a chosen digest, extract
+# the binary and verify the attestation before installing it. Nothing here
+# deploys. Plan: docs/execution-plans/2026-12-01-server-cicd.md in the
+# Catbird+Petrel workspace.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-binary-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_NET_RETRY: "10"
+  CARGO_INCREMENTAL: "0"
+  SQLX_OFFLINE: "true"
+  CMAKE_POLICY_VERSION_MINIMUM: "3.5"
+  IMAGE: ghcr.io/joshlacal/catbird-firehose
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    # Debian bookworm (glibc 2.36) is older than the production host
+    # (Debian 13), so the binary runs there; the same image builds mls-ds.
+    container: rust:1.97.1-bookworm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          path: catbird-firehose
+          persist-credentials: false
+
+      - name: Clone pinned sibling repos
+        id: siblings
+        run: |
+          set -eu
+          env_file=catbird-firehose/scripts/canonical-sibling-provenance.env
+          value() { awk -F= -v key="$1" '$1 == key { print substr($0, index($0, "=") + 1); exit }' "$env_file"; }
+          clone() {
+            git clone --filter=blob:none "https://github.com/joshlacal/$1.git" "$1"
+            git -C "$1" checkout --detach "$2"
+          }
+          clone Petrel "$(value PETREL_COMMIT)"
+          clone PetrelCatbird "$(value PETREL_CATBIRD_COMMIT)"
+          echo "petrel=$(value PETREL_COMMIT)" >> "$GITHUB_OUTPUT"
+          echo "overlay=$(value PETREL_CATBIRD_COMMIT)" >> "$GITHUB_OUTPUT"
+
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake jq
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@779680da715d629ac1d338a641029a2f4372abb5 # v2.8.2
+        with:
+          workspaces: catbird-firehose
+          key: release
+
+      - name: Verify sibling provenance
+        working-directory: catbird-firehose
+        run: ./scripts/check-canonical-sibling-provenance.sh
+
+      - name: Build release binary
+        working-directory: catbird-firehose
+        run: cargo build --release --locked -p catbird-firehose --bin catbird-firehose
+
+      - name: Write release manifest
+        env:
+          PETREL: ${{ steps.siblings.outputs.petrel }}
+          OVERLAY: ${{ steps.siblings.outputs.overlay }}
+        run: |
+          set -eu
+          mkdir -p out
+          cp catbird-firehose/target/release/catbird-firehose out/catbird-firehose
+          sha=$(sha256sum out/catbird-firehose | cut -d' ' -f1)
+          glibc=$(ldd --version | head -n1 | awk '{print $NF}')
+          rustc=$(rustc --version)
+          newest=$(ls catbird-firehose/migrations | sort | tail -n1)
+          cat > out/release-manifest.json <<JSON
+          {
+            "schema": 1,
+            "service": "catbird-firehose",
+            "repository": "${GITHUB_REPOSITORY}",
+            "commit": "${GITHUB_SHA}",
+            "binary": "catbird-firehose",
+            "binary_sha256": "${sha}",
+            "petrel_commit": "${PETREL}",
+            "petrel_catbird_commit": "${OVERLAY}",
+            "rustc": "${rustc}",
+            "built_against_glibc": "${glibc}",
+            "newest_migration": "${newest}",
+            "run": "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          }
+          JSON
+          cat out/release-manifest.json
+          ldd out/catbird-firehose
+
+      - name: Upload binary
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: release-catbird-firehose
+          path: out/
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Attest and publish
+    needs: build
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Download binary
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-catbird-firehose
+          path: out
+
+      - name: Check manifest matches binary
+        run: |
+          set -eu
+          want=$(jq -r .binary_sha256 out/release-manifest.json)
+          got=$(sha256sum out/catbird-firehose | cut -d' ' -f1)
+          test "$want" = "$got"
+          chmod 0755 out/catbird-firehose
+
+      - name: Attest binary provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: out/catbird-firehose
+
+      - name: Log in to GHCR
+        uses: docker/login-action@74a5d142397b4f367a81961eba4e8cd7edddf772 # v3.4.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@b5ca514318bd6ebac0fb2aedd5d36ec1b5c232a2 # v3.10.0
+
+      # A FROM-scratch image is only a carrier: the host extracts the binary
+      # with `docker create` + `docker cp` and runs it natively, as today.
+      - name: Write carrier Dockerfile
+        run: |
+          printf 'FROM scratch\nCOPY catbird-firehose /catbird-firehose\nCOPY release-manifest.json /release-manifest.json\n' > out/Dockerfile
+          short=$(printf '%s' "$GITHUB_SHA" | cut -c1-8)
+          echo "TAGS=${IMAGE}:main-${short},${IMAGE}:sha-${GITHUB_SHA}" >> "$GITHUB_ENV"
+
+      - name: Push carrier image
+        id: push
+        uses: docker/build-push-action@14487ce63c7a62a4a324b0bfb37086795e31c6c1 # v6.14.0
+        with:
+          context: out
+          platforms: linux/amd64
+          push: true
+          provenance: false
+          tags: ${{ env.TAGS }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+
+      - name: Attest image provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        env:
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### ${IMAGE}"
+            echo
+            echo "\`${IMAGE}@${DIGEST}\`"
+            echo
+            echo "binary sha256 \`$(jq -r .binary_sha256 out/release-manifest.json)\`"
+          } >> "$GITHUB_STEP_SUMMARY"
