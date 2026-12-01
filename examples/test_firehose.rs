@@ -15,6 +15,10 @@ use tokio::sync::broadcast;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
+    // Same provider choice as the service binary (see src/tls.rs): both rustls providers
+    // are compiled in, so the default must be installed before the websocket connects.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+
     tracing_subscriber::fmt()
         .with_max_level(tracing::Level::INFO)
         .init();

@@ -1,5 +1,6 @@
 mod config;
 mod logging;
+mod tls;
 
 use anyhow::Result;
 use catbird_firehose_consumer_push::subscriptions::ActivitySubscriptionManager;
@@ -54,6 +55,8 @@ fn spawn_cursor_cleanup_task(
 }
 
 fn main() -> Result<()> {
+    tls::install_crypto_provider();
+
     let worker_threads = std::env::var("TOKIO_WORKER_THREADS")
         .ok()
         .and_then(|s| s.parse::<usize>().ok())
